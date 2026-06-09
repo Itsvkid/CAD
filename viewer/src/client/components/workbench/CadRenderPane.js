@@ -1,7 +1,9 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import CadViewer from "../CadViewer";
 import DxfViewer from "../DxfViewer";
+import ModalViewer from "../ModalViewer";
 import ImplicitCadViewer from "../ImplicitCadViewer";
+import { isModalGlbBuffer } from "cadjs/common/modalScene.js";
 import { CircleAlert, X } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -250,8 +252,22 @@ export default function CadRenderPane({
   copyButtonLabel,
   handleCopySelection,
   handleScreenshotCopy,
+  selectedGlbUrl = "",
   urdfPosePicker = null
 }) {
+  // A modal GLB (morph target + baked clip per mode) opens in the interactive
+  // ModalViewer instead of the static CAD pipeline. Detect it from the bytes.
+  const [modalUrl, setModalUrl] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    setModalUrl("");
+    if (!selectedGlbUrl) return undefined;
+    fetch(selectedGlbUrl)
+      .then((r) => r.arrayBuffer())
+      .then((buf) => { if (!cancelled && isModalGlbBuffer(buf)) setModalUrl(selectedGlbUrl); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [selectedGlbUrl]);
   const liveStepAnimation = useStepAnimationSnapshot();
   const resolvedStepParameters = useMemo(() => {
     if (!stepParameters?.animationState?.playing) {
@@ -360,7 +376,14 @@ export default function CadRenderPane({
 
   return (
     <div className="absolute inset-0">
-      {implicitMode ? (
+      {modalUrl ? (
+        <ModalViewer
+          ref={viewerRef}
+          assetUrl={modalUrl}
+          modelKey={activeModelKey}
+          onViewerAlertChange={handleViewerAlertChange}
+        />
+      ) : implicitMode ? (
         <ImplicitCadViewer
           key={`implicit:${activeModelKey}`}
           ref={viewerRef}
