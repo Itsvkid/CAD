@@ -20,7 +20,6 @@ import {
 import { resolveStepModuleFeatures } from "./stepModule.js";
 import {
   applyStepModuleEffectsToRecords,
-  buildPartTransformMatrix,
   buildStepModuleContext,
   createStepModuleEffectsApi,
   displayTransformForPart
@@ -741,7 +740,11 @@ function buildPartGeometryEntry(THREE, meshData, part, recomputeNormals = false)
         new THREE.BufferAttribute(new Float32Array(rawColors), 3)
       );
     }
-    if (!sourceMesh) {
+    if (sourceMesh) {
+      // Shared component geometry: source the (triangle-local) surface-edge attributes from
+      // the component itself so packages still render CAD edges on the shared-geometry path.
+      setSurfaceEdgeAttributes(THREE, geometry, sourceMesh, 0, vertexCount);
+    } else {
       setSurfaceEdgeAttributes(THREE, geometry, meshData, vertexOffset, vertexCount);
     }
     applyGeometryNormals(THREE, geometry, localNormals, recomputeNormals);
@@ -1008,6 +1011,12 @@ export function applyMaterialSettingsToRecord(THREE, record, materialSettings, {
   baseTheme = DEFAULT_THEME,
   displayMode = CAD_DISPLAY_MODE.SOLID
 } = {}) {
+  if (record?.instanced) {
+    // Instanced buckets carry per-instance color (occurrence override) on the
+    // shared material; per-record color mutation does not apply. Source-color /
+    // override handling for the instanced path is a later increment.
+    return;
+  }
   if (!record?.material || !materialSettings) {
     return;
   }
@@ -1425,10 +1434,12 @@ function effectiveBoundsFromRecords(THREE, records, fallbackBounds) {
     if (record.effectVisible === false) {
       continue;
     }
-    const baseMatrix = buildPartTransformMatrix(THREE, record.baseTransform);
-    const effectMatrix = record.effectMatrix instanceof THREE.Matrix4 ? record.effectMatrix.clone() : null;
-    const combinedMatrix = effectMatrix ? effectMatrix.multiply(baseMatrix) : baseMatrix;
-    boundsList.push(transformedBounds(THREE, record.partBounds, combinedMatrix));
+    // record.partBounds is world-space at rest pose: composed packages fold the
+    // occurrence transform into part.bounds and legacy meshDatas bake vertices,
+    // so re-applying baseTransform here would double it. Only the module-effect
+    // delta (a world-space post-transform) moves the bounds.
+    const effectMatrix = record.effectMatrix instanceof THREE.Matrix4 ? record.effectMatrix : null;
+    boundsList.push(transformedBounds(THREE, record.partBounds, effectMatrix));
   }
   return mergeBoundsList(boundsList) || fallbackBounds;
 }
@@ -1653,7 +1664,7 @@ function selectorValuesFromEntry(value) {
     .filter(Boolean);
 }
 
-function normalizedSelectorValues(value) {
+export function normalizedSelectorValues(value) {
   return selectorEntries(value).flatMap(selectorValuesFromEntry);
 }
 

@@ -1,13 +1,13 @@
 import {
-  assemblyUsesSelfContainedMesh,
-  buildSelfContainedAssemblyMeshData
+  buildComposedPackageMeshData
 } from "../lib/assembly/meshData.js";
 import { buildMeshDataFromGlbBuffer } from "../lib/render/glbMeshData.js";
+import { buildMeshDataFromStlBuffer } from "../lib/render/stlMeshData.js";
+import { buildMeshDataFrom3MfBuffer } from "../lib/render/threeMfMeshData.js";
 import {
   loadRenderDisplayEdgeBundle,
   loadRenderGlb,
-  loadRenderSelectorBundle,
-  loadRenderTopologyIndex
+  loadRenderSelectorBundle
 } from "../lib/stepRenderAssetClient.js";
 import {
   buildDisplayEdgeRuntime,
@@ -77,7 +77,10 @@ export function sourceIsStep(sourceOrKind) {
 }
 
 function assertStepOnlyOption(kind, value, label) {
-  if (value === undefined || value === null) {
+  // An empty value means the option was not provided (stepParameterUrl defaults to
+  // the empty string), so there is nothing step-only to reject — required for direct
+  // non-STEP mesh sources, which reach loadSource with no step parameters at all.
+  if (value === undefined || value === null || value === "") {
     return;
   }
   if (!sourceIsStep(kind)) {
@@ -86,12 +89,9 @@ function assertStepOnlyOption(kind, value, label) {
 }
 
 async function loadStepMeshFromGlb(glbUrl) {
-  const meshData = await loadRenderGlb(glbUrl);
-  const topology = await loadRenderTopologyIndex(glbUrl);
-  if (assemblyUsesSelfContainedMesh(topology)) {
-    return buildSelfContainedAssemblyMeshData(topology, meshData);
-  }
-  return meshData;
+  // A plain (non-package) GLB URL is a single mesh blob — assemblies are component-GLB
+  // packages loaded via loadPackageMeshData, not self-contained monolith GLBs.
+  return loadRenderGlb(glbUrl);
 }
 
 async function loadSelectorRuntime(glbUrl, { cadPath = "" } = {}) {
@@ -128,6 +128,28 @@ async function loadDisplayEdgeRuntime(glbUrl) {
   }
 }
 
+async function loadPackageMeshData(packageInfo) {
+  const descriptor = isObject(packageInfo.descriptor) ? packageInfo.descriptor : null;
+  if (!descriptor) {
+    throw new Error("Assembly package render job is missing its descriptor");
+  }
+  const componentUrls = isObject(packageInfo.componentUrls) ? packageInfo.componentUrls : {};
+  const components = isObject(descriptor.components) ? descriptor.components : {};
+  const componentMeshDataByCid = {};
+  for (const cid of Object.keys(components)) {
+    const url = String(componentUrls[cid] || "").trim();
+    if (!url) {
+      throw new Error(`Assembly package component ${cid} has no resolved URL`);
+    }
+    const response = await fetch(url, { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error(`Failed to load component GLB ${cid}: HTTP ${response.status}`);
+    }
+    componentMeshDataByCid[cid] = await buildMeshDataFromGlbBuffer(await response.arrayBuffer());
+  }
+  return buildComposedPackageMeshData(descriptor, componentMeshDataByCid);
+}
+
 async function loadMeshDataFromUrl(url, kind) {
   if (sourceIsStep(kind)) {
     return loadStepMeshFromGlb(url);
@@ -138,6 +160,20 @@ async function loadMeshDataFromUrl(url, kind) {
       throw new Error(`Failed to load GLB source: HTTP ${response.status}`);
     }
     return buildMeshDataFromGlbBuffer(await response.arrayBuffer());
+  }
+  if (kind === SOURCE_KIND.STL) {
+    const response = await fetch(url, { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error(`Failed to load STL source: HTTP ${response.status}`);
+    }
+    return buildMeshDataFromStlBuffer(await response.arrayBuffer());
+  }
+  if (kind === SOURCE_KIND.THREE_MF) {
+    const response = await fetch(url, { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error(`Failed to load 3MF source: HTTP ${response.status}`);
+    }
+    return buildMeshDataFrom3MfBuffer(await response.arrayBuffer());
   }
   throw new Error(`Unsupported render source kind: ${kind || SOURCE_KIND.UNKNOWN}`);
 }
@@ -206,6 +242,37 @@ export async function loadSource(input, options = {}) {
   assertStepOnlyOption(kind, stepParameterUrl, "stepParameterUrl");
 
   let meshData = explicitMeshData;
+  // Component-GLB package: the canonical assembly artifact is a directory, so there is
+  // no single GLB to load. Fetch each unique component GLB and compose them in world
+  // space from the descriptor (transforms baked per occurrence). Picking is not wired
+  // for packages yet, so the selector runtime is left empty (renders, no selection).
+  const packageInfo = isObject(inputObject.package) ? inputObject.package : (
+    isObject(resolved.package) ? resolved.package : null
+  );
+  if (!meshData && packageInfo) {
+    meshData = await loadPackageMeshData(packageInfo);
+    const packageSelectorRuntime = inputObject.selectorRuntime || options.selectorRuntime || null;
+    return {
+      kind: "step",
+      meshData,
+      selectorRuntime: packageSelectorRuntime,
+      displayEdgeRuntime: inputObject.displayEdgeRuntime || options.displayEdgeRuntime || null,
+      // Parameter sidecars resolve features against composed occurrence ids, so
+      // they stay fully functional for package sources even without a selector
+      // runtime (feature refs prefix-match meshData part occurrence ids).
+      stepParameterSource: await loadStepParameters({
+        kind: "step",
+        stepParameters,
+        stepParameterUrl,
+        cadPath,
+        selectorRuntime: packageSelectorRuntime
+      }),
+      resolved,
+      url: "",
+      glbUrl: "",
+      cadPath
+    };
+  }
   const glbUrl = String(inputObject.glbUrl || resolved.glbUrl || options.glbUrl || "").trim();
   const url = String(typeof input === "string" ? input : inputObject.url || resolved.url || glbUrl || "").trim();
 
@@ -226,8 +293,17 @@ export async function loadSource(input, options = {}) {
       meshData = await loadMeshDataFromUrl(sourceIsStep(kind) ? glbUrl || url : url, kind);
     }
 
-    const selectorRuntime = inputObject.selectorRuntime || options.selectorRuntime || await loadSelectorRuntime(glbUrl || url, { cadPath });
-    const displayEdgeRuntime = inputObject.displayEdgeRuntime || options.displayEdgeRuntime || await loadDisplayEdgeRuntime(glbUrl || url);
+    // Selector/display-edge runtimes ride in STEP topology GLB extras. Direct mesh
+    // kinds have none, and loading them anyway re-downloads the mesh binary just to
+    // fail the GLB container parse — gate by kind so "no selectors for meshes" is
+    // intent, not a swallowed error (matches the CLI's mesh-input validation).
+    const stepSidecarsEnabled = sourceIsStep(kind);
+    const selectorRuntime = inputObject.selectorRuntime || options.selectorRuntime || (
+      stepSidecarsEnabled ? await loadSelectorRuntime(glbUrl || url, { cadPath }) : null
+    );
+    const displayEdgeRuntime = inputObject.displayEdgeRuntime || options.displayEdgeRuntime || (
+      stepSidecarsEnabled ? await loadDisplayEdgeRuntime(glbUrl || url) : null
+    );
     const stepParameterSource = await loadStepParameters({
       kind,
       stepParameters,

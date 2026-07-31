@@ -11,12 +11,10 @@ import {
   listSidebarItems,
   filenameLabelForEntry,
   normalizeCadFileQueryParam,
-  readCadDirParam,
   sidebarDirectoryPath,
   sidebarDirectoryIdForEntry,
   sidebarLabelForEntry,
   shouldDeferFileParamSelection,
-  writeCadDirParam,
   writeCadParam
 } from "./sidebar.js";
 import {
@@ -54,9 +52,6 @@ import {
   cloneThemePresetSettings,
   normalizeThemeSettings
 } from "cadjs/lib/themeSettings.js";
-import {
-  readStoredActiveCadDir
-} from "./cadViewerDirectorySession.mjs";
 import {
   CAD_WORKSPACE_MIN_MODEL_VIEWPORT_WIDTH,
   canFitDesktopPanels,
@@ -178,9 +173,8 @@ test("entryIconStatus marks buildable STEP artifacts as generating in production
   assert.deepEqual(
     entryIconStatus(entry, {
       sourceFormat: "step",
-      entryKey: "benchmarks/bracket.step",
       hasMesh: false,
-      activeGenerationFiles: ["benchmarks/.bracket.step.glb"],
+      activeStepArtifactGenerationFiles: ["benchmarks/bracket.step"],
       stepArtifactGenerationAvailable: false
     }),
     {
@@ -260,7 +254,8 @@ test("entryIconStatus marks buildable STEP artifacts as generating in production
       artifactGenerating: false,
       artifactStale: false,
       artifactWarning: false,
-      loading: true,
+      // An un-built / not-yet-loaded entry is no longer shown as "loading" in the static file list.
+      loading: false,
       pending: true,
       sourceFormat: "gcode",
       statusLabel: "pending"
@@ -418,19 +413,18 @@ test("entryIconStatus treats active generator runs as loading and suppresses art
   assert.deepEqual(
     entryIconStatus(entry, {
       sourceFormat: "step",
-      entryKey: "robots/tom/tom.step",
       hasMesh: false,
-      activeGenerationFiles: ["robots/tom/tom.step"]
+      activeStepArtifactGenerationFiles: ["robots/tom/tom.step"]
     }),
     {
       artifactBuildable: true,
-      artifactGenerating: false,
+      artifactGenerating: true,
       artifactStale: true,
       artifactWarning: false,
       loading: true,
       pending: true,
       sourceFormat: "step",
-      statusLabel: "generating"
+      statusLabel: "generating artifact"
     }
   );
 
@@ -439,9 +433,8 @@ test("entryIconStatus treats active generator runs as loading and suppresses art
       sourceFormat: "step",
       status: entryIconStatus(entry, {
         sourceFormat: "step",
-        entryKey: "robots/tom/tom.step",
         hasMesh: false,
-        activeGenerationFiles: ["robots/tom/tom.step"]
+        activeStepArtifactGenerationFiles: ["robots/tom/tom.step"]
       })
     }),
     ENTRY_ICON_KIND.LOADING
@@ -650,6 +643,29 @@ test("filenameLabelForEntry shows canonical step, stl, 3mf, glb, gcode, dxf, urd
       source: { format: "gcode", path: "toolpaths/bracket.gcode" }
     }),
     "bracket.gcode"
+  );
+});
+
+test("filenameLabelForEntry surfaces Python-generated STEP models as .step.py", () => {
+  // A gen_step Python model has no committed STEP (logical `<stem>.step`, real source `<stem>.py`);
+  // show it as `<stem>.step.py` so the explorer distinguishes generators from static STEP files.
+  assert.equal(
+    filenameLabelForEntry({
+      file: "simple/spur_gear_blank.step",
+      kind: "part",
+      sourceKind: "python",
+      sourcePath: "simple/spur_gear_blank.py"
+    }),
+    "spur_gear_blank.step.py"
+  );
+  // A committed STEP (sourceKind step) keeps the plain `.step` label.
+  assert.equal(
+    filenameLabelForEntry({
+      file: "imports/widget.step",
+      kind: "part",
+      sourceKind: "step"
+    }),
+    "widget.step"
   );
 });
 
@@ -1124,8 +1140,8 @@ test("theme URL param is ignored in favor of stored theme state", () => {
   try {
     assert.equal(writeThemeSettings(cloneThemePresetSettings("workbench")), true);
     assert.deepEqual(readThemeSettingsState(), {
-      presetId: "workbench",
-      settings: cloneThemePresetSettings("workbench")
+      presetId: "workbench-light",
+      settings: cloneThemePresetSettings("workbench-light")
     });
   } finally {
     if (originalWindow === undefined) {
@@ -1150,12 +1166,12 @@ test("appearance URL param overrides stored theme state without mutating persist
     const storedTheme = JSON.parse(globalThis.window.localStorage.getItem(THEME_STORAGE_KEY));
     assert.equal(storedTheme.activeThemeId, "blue");
     assert.deepEqual(readThemeSettingsStateFromAppearanceQuery(), {
-      presetId: "workbench",
-      settings: cloneThemePresetSettings("workbench")
+      presetId: "workbench-light",
+      settings: cloneThemePresetSettings("workbench-light")
     });
     assert.deepEqual(readThemeSettingsState(), {
-      presetId: "workbench",
-      settings: cloneThemePresetSettings("workbench")
+      presetId: "workbench-light",
+      settings: cloneThemePresetSettings("workbench-light")
     });
     assert.equal(
       JSON.parse(globalThis.window.localStorage.getItem(THEME_STORAGE_KEY)).activeThemeId,
@@ -1197,9 +1213,9 @@ test("theme persistence ignores stale stored built-in workbench snapshots", () =
     );
 
     const state = readThemeSettingsState();
-    const availableWorkbenchPresets = readCustomThemePresets().filter((preset) => preset.id === "workbench");
-    assert.equal(state.presetId, "workbench");
-    assert.deepEqual(state.settings, cloneThemePresetSettings("workbench"));
+    const availableWorkbenchPresets = readCustomThemePresets().filter((preset) => preset.id === "workbench-light");
+    assert.equal(state.presetId, "workbench-light");
+    assert.deepEqual(state.settings, cloneThemePresetSettings("workbench-light"));
     assert.equal(availableWorkbenchPresets.length, 1);
     assert.deepEqual(availableWorkbenchPresets[0].settings, cloneThemePresetSettings("workbench"));
   } finally {
@@ -1220,8 +1236,8 @@ test("theme default stays on workbench under system dark mode", () => {
 
   try {
     assert.deepEqual(readThemeSettingsState(), {
-      presetId: "workbench",
-      settings: cloneThemePresetSettings("workbench")
+      presetId: "workbench-light",
+      settings: cloneThemePresetSettings("workbench-light")
     });
   } finally {
     if (originalWindow === undefined) {
@@ -1335,8 +1351,8 @@ test("theme persistence ignores legacy stored theme state", () => {
     );
 
     assert.deepEqual(readThemeSettingsState(), {
-      presetId: "workbench",
-      settings: cloneThemePresetSettings("workbench")
+      presetId: "workbench-light",
+      settings: cloneThemePresetSettings("workbench-light")
     });
   } finally {
     if (originalWindow === undefined) {
@@ -1375,12 +1391,12 @@ test("theme persistence ignores previous theme library versions", () => {
       })
     );
 
-    const availableWorkbenchPresets = readCustomThemePresets().filter((preset) => preset.id === "workbench");
+    const availableWorkbenchPresets = readCustomThemePresets().filter((preset) => preset.id === "workbench-light");
     assert.equal(availableWorkbenchPresets.length, 1);
     assert.deepEqual(availableWorkbenchPresets[0].settings, cloneThemePresetSettings("workbench"));
     assert.deepEqual(readThemeSettingsState(), {
-      presetId: "workbench",
-      settings: cloneThemePresetSettings("workbench")
+      presetId: "workbench-light",
+      settings: cloneThemePresetSettings("workbench-light")
     });
   } finally {
     if (originalWindow === undefined) {
@@ -1421,8 +1437,8 @@ test("theme persistence ignores stored themes with removed source presets", () =
 
     assert.equal(readCustomThemePresets().some((preset) => preset.id === "custom:retired-shop"), false);
     assert.deepEqual(readThemeSettingsState(), {
-      presetId: "workbench",
-      settings: cloneThemePresetSettings("workbench")
+      presetId: "workbench-light",
+      settings: cloneThemePresetSettings("workbench-light")
     });
   } finally {
     if (originalWindow === undefined) {
@@ -1549,11 +1565,11 @@ test("themes can be deleted from local storage while at least one remains", () =
     assert.equal(storedTheme.activeThemeId, "");
     assert.equal(storedTheme.themes.some((preset) => preset.id === shopPreset.id), true);
     assert.deepEqual(readThemeSettingsState(readCustomThemePresets()), {
-      presetId: "workbench",
-      settings: cloneThemePresetSettings("workbench")
+      presetId: "workbench-light",
+      settings: cloneThemePresetSettings("workbench-light")
     });
-    assert.equal(deleteCustomThemePreset("workbench"), false);
-    assert.equal(readCustomThemePresets().some((preset) => preset.id === "workbench"), true);
+    assert.equal(deleteCustomThemePreset("workbench-light"), false);
+    assert.equal(readCustomThemePresets().some((preset) => preset.id === "workbench-light"), true);
   } finally {
     if (originalWindow === undefined) {
       delete globalThis.window;
@@ -2209,126 +2225,31 @@ test("writeCadParam can push user navigation history", () => {
   }
 });
 
-test("writeCadParam stores active dir and omits dir for directory file selections", () => {
+test("writeCadParam leaves the directory path untouched", () => {
+  // The directory lives in the URL's path; selecting a file must only touch the query.
   const originalWindow = globalThis.window;
   const calls = [];
   globalThis.window = {
     location: {
-      href: "http://viewer.test/?dir=docs%2Fpublic&refs=%23f2",
-      pathname: "/",
-      search: "?dir=docs%2Fpublic&refs=%23f2",
-      hash: ""
-    },
-    history: {
-      replaceState: (...args) => calls.push(args)
-    },
-    sessionStorage: createMemoryStorage()
-  };
-
-  try {
-    writeCadParam("hero/planetary_gear_assembly.step.glb");
-    assert.equal(calls.length, 1);
-    const nextUrl = new URL(`http://viewer.test${calls[0][2]}`);
-    assert.equal(nextUrl.searchParams.has("dir"), false);
-    assert.equal(nextUrl.searchParams.get("file"), "hero/planetary_gear_assembly.step.glb");
-    assert.equal(nextUrl.searchParams.has("refs"), false);
-    assert.equal(readStoredActiveCadDir(), "docs/public");
-  } finally {
-    if (originalWindow === undefined) {
-      delete globalThis.window;
-    } else {
-      globalThis.window = originalWindow;
-    }
-  }
-});
-
-test("writeCadParam keeps explicit dir when clearing file selection", () => {
-  const originalWindow = globalThis.window;
-  const calls = [];
-  globalThis.window = {
-    location: {
-      href: "http://viewer.test/?dir=docs%2Fpublic&file=hero%2Fplanetary_gear_assembly.step.glb",
-      pathname: "/",
-      search: "?dir=docs%2Fpublic&file=hero%2Fplanetary_gear_assembly.step.glb",
-      hash: ""
-    },
-    history: {
-      replaceState: (...args) => calls.push(args)
-    },
-    sessionStorage: createMemoryStorage()
-  };
-
-  try {
-    writeCadParam("");
-    assert.equal(calls.length, 1);
-    const nextUrl = new URL(`http://viewer.test${calls[0][2]}`);
-    assert.equal(nextUrl.searchParams.get("dir"), "docs/public");
-    assert.equal(nextUrl.searchParams.has("file"), false);
-  } finally {
-    if (originalWindow === undefined) {
-      delete globalThis.window;
-    } else {
-      globalThis.window = originalWindow;
-    }
-  }
-});
-
-test("writeCadParam keeps explicit dir when active dir cannot be stored", () => {
-  const originalWindow = globalThis.window;
-  const calls = [];
-  globalThis.window = {
-    location: {
-      href: "http://viewer.test/?dir=docs%2Fpublic",
-      pathname: "/",
-      search: "?dir=docs%2Fpublic",
-      hash: ""
-    },
-    history: {
-      replaceState: (...args) => calls.push(args)
-    }
-  };
-
-  try {
-    writeCadParam("hero/planetary_gear_assembly.step.glb");
-    assert.equal(calls.length, 1);
-    const nextUrl = new URL(`http://viewer.test${calls[0][2]}`);
-    assert.equal(nextUrl.searchParams.get("dir"), "docs/public");
-    assert.equal(nextUrl.searchParams.get("file"), "hero/planetary_gear_assembly.step.glb");
-  } finally {
-    if (originalWindow === undefined) {
-      delete globalThis.window;
-    } else {
-      globalThis.window = originalWindow;
-    }
-  }
-});
-
-test("writeCadDirParam selects a workspace and clears file selection", () => {
-  const originalWindow = globalThis.window;
-  const calls = [];
-  globalThis.window = {
-    location: {
-      href: "http://viewer.test/?file=parts%2Fsample_plate.step&refs=f2",
-      pathname: "/",
-      search: "?file=parts%2Fsample_plate.step&refs=f2",
+      href: "http://viewer.test/workspace/models?file=parts%2Fold.step&refs=f2",
+      pathname: "/workspace/models",
+      search: "?file=parts%2Fold.step&refs=f2",
       hash: ""
     },
     history: {
       replaceState: (...args) => calls.push(["replace", ...args]),
       pushState: (...args) => calls.push(["push", ...args])
-    },
-    sessionStorage: createMemoryStorage()
+    }
   };
 
   try {
-    assert.equal(readCadDirParam(), null);
-    writeCadDirParam("/workspace/models", { history: "push" });
+    writeCadParam("parts/sample_plate.step", { history: "push" });
     assert.deepEqual(calls.map((call) => call[0]), ["push"]);
     const nextUrl = new URL(`http://viewer.test${calls[0][3]}`);
-    assert.equal(nextUrl.searchParams.get("dir"), "/workspace/models");
-    assert.equal(nextUrl.searchParams.has("file"), false);
+    assert.equal(nextUrl.pathname, "/workspace/models");
+    assert.equal(nextUrl.searchParams.get("file"), "parts/sample_plate.step");
+    assert.equal(nextUrl.searchParams.has("dir"), false);
     assert.equal(nextUrl.searchParams.has("refs"), false);
-    assert.equal(readStoredActiveCadDir(), "/workspace/models");
   } finally {
     if (originalWindow === undefined) {
       delete globalThis.window;
